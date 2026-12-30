@@ -424,6 +424,13 @@ def build_background_launch_cmd(
         cmd.extend(list(extra_args))
 
     if show_chrome:
+        cmd.extend(
+            [
+                "--disable-background-timer-throttling",
+                "--disable-renderer-backgrounding",
+                "--disable-backgrounding-occluded-windows",
+            ]
+        )
         if url:
             cmd.append(url)
         return cmd

@@ -5,7 +5,7 @@ README = Path(__file__).with_name("README.md")
 
 setup(
     name="gemini-page-cli",
-    version="0.1.0",
+    version="0.3.1",
     description="CLI remote controller for a dedicated signed-in Gemini Web page over Chrome CDP.",
     long_description=README.read_text(encoding="utf-8") if README.is_file() else "",
     long_description_content_type="text/markdown",

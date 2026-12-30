@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import signal
 import sys
 import threading
@@ -503,33 +504,8 @@ def open_task(
     guard_retry_interval_ms: int = 500,
     task_id: Optional[str] = None,
 ) -> Dict[str, Any]:
-    state = checked(
-        session,
-        require_prompt=False,
-        expected_account=expected_account,
-        forbidden_markers=forbidden_markers,
-        protected_ids=protected_ids,
-        on_protected_refused=on_protected_refused,
-        guard_retry_ms=guard_retry_ms,
-        guard_retry_interval_ms=guard_retry_interval_ms,
-        task_id=task_id,
-    )
-    url = str(state.get("url") or "")
-    if "/app/" not in url and url.rstrip("/") != ADAPTER["url"]:
-        raise DriverError(
-            "page-cli: 页面适配器失效：当前页面不是 Gemini /app。没有重发，也没有关闭页面。",
-            classification="adapter_broken",
-            reason="adapter_broken",
-        )
-    # Spec 4.1.5 #3 / M5: Existing conversation locks model; reject non-'keep' --model BEFORE waiting on home mode buttons.
-    if requested_model and requested_model.strip().lower() != "keep" and extract_conversation_id(url) is not None:
-        raise DriverError(
-            "page-cli: 当前标签页为已有对话，按设计锁定模型，不支持切换模型；已停止且未点击、未发送（如需沿用当前模型请传 --model keep）。",
-            classification="model_locked",
-            reason="model_locked",
-        )
     deadline = time.monotonic() + timeout
-    while time.monotonic() < deadline:
+    while True:
         state = checked(
             session,
             require_prompt=False,
@@ -541,11 +517,50 @@ def open_task(
             guard_retry_interval_ms=guard_retry_interval_ms,
             task_id=task_id,
         )
+        url = str(state.get("url") or "")
+        is_transient_blank = (not url) or url.lower().startswith("about:blank")
+        if is_transient_blank:
+            if time.monotonic() >= deadline:
+                raise DriverError(
+                    "page-cli: 页面适配器失效：当前页面不是 Gemini /app。没有重发，也没有关闭页面。",
+                    classification="adapter_broken",
+                    reason="adapter_broken",
+                )
+            time.sleep(0.2)
+            continue
+        if "/app/" not in url and url.rstrip("/") != ADAPTER["url"]:
+            raise DriverError(
+                "page-cli: 页面适配器失效：当前页面不是 Gemini /app。没有重发，也没有关闭页面。",
+                classification="adapter_broken",
+                reason="adapter_broken",
+            )
+        break
+    # Spec 4.1.5 #3 / M5: Existing conversation locks model; reject non-'keep' --model BEFORE waiting on home mode buttons.
+    if requested_model and requested_model.strip().lower() != "keep" and extract_conversation_id(url) is not None:
+        raise DriverError(
+            "page-cli: 当前标签页为已有对话，按设计锁定模型，不支持切换模型；已停止且未点击、未发送（如需沿用当前模型请传 --model keep）。",
+            classification="model_locked",
+            reason="model_locked",
+        )
+    while True:
         is_existing = extract_conversation_id(str(state.get("url") or "")) is not None
         modes_ready = (state.get("task") and state.get("chat")) or (allow_existing_conversation and is_existing)
         if state.get("ready") == "complete" and state.get("prompt") and modes_ready:
             return state
+        if time.monotonic() >= deadline:
+            break
         time.sleep(0.5)
+        state = checked(
+            session,
+            require_prompt=False,
+            expected_account=expected_account,
+            forbidden_markers=forbidden_markers,
+            protected_ids=protected_ids,
+            on_protected_refused=on_protected_refused,
+            guard_retry_ms=guard_retry_ms,
+            guard_retry_interval_ms=guard_retry_interval_ms,
+            task_id=task_id,
+        )
     raise DriverError(
         "page-cli: 页面适配器失效：Gemini 编辑框或模式按钮未在超时内就绪。没有重发，也没有关闭页面。",
         classification="adapter_broken",
@@ -553,11 +568,120 @@ def open_task(
     )
 
 
+def _normalize_editor_text(text: str) -> str:
+    """Normalize line breaks and contenteditable spacing for Quill innerText comparison.
+
+    Quill wraps each line in <p>...</p> (and blank lines in <p><br></p>), so Chromium's
+    innerText expands single \\n into \\n\\n (and blank lines into \\n\\n\\n\\n), may convert
+    spaces to NBSP (\\u00a0), and may insert zero-width markers (\\u200b/\\ufeff). Compare
+    non-empty trimmed lines in exact order.
+    """
+    cleaned = re.sub(r"[\u200b\ufeff]", "", text.replace("\r\n", "\n").replace("\r", "\n"))
+    lines = [
+        re.sub(r"[ \t\u00a0]+", " ", ln).strip()
+        for ln in cleaned.split("\n")
+    ]
+    return "\n".join(ln for ln in lines if ln)
+
+
 def compute_prompt_marker(prompt: str) -> str:
-    if prompt.startswith("@Gembridge"):
-        rest = prompt[len("@Gembridge") :].strip()
-        return rest[:50] if rest else "Gembridge"
-    return prompt.strip()[:50]
+    text = prompt[len("@Gembridge") :].strip() if prompt.startswith("@Gembridge") else prompt.strip()
+    if not text:
+        return "Gembridge" if prompt.startswith("@Gembridge") else ""
+    first_line = next(
+        (ln.strip() for ln in text.replace("\r\n", "\n").replace("\r", "\n").split("\n") if ln.strip()),
+        "",
+    )
+    return first_line[:50]
+
+
+_IDLE_CALLBACK_SHIM_JS = """(() => {
+  const vis = document.visibilityState;
+  let patched = false;
+  if (typeof window.requestIdleCallback === 'function' && !window.__pageCliRicShim) {
+    const hasOwn = Object.prototype.hasOwnProperty.call(window, 'requestIdleCallback');
+    const origFn = window.requestIdleCallback;
+    const wrapped = function(cb, opts) {
+      if (opts && typeof opts.timeout === 'number' && isFinite(opts.timeout) && opts.timeout <= 200) {
+        return origFn.call(window, cb, opts);
+      }
+      return origFn.call(window, cb, Object.assign({}, opts || {}, {timeout: 50}));
+    };
+    window.requestIdleCallback = wrapped;
+    window.__pageCliRicShim = {origFn, hasOwn, wrapped};
+    patched = true;
+  }
+  return {vis, patched, active: Boolean(window.__pageCliRicShim)};
+})()"""
+
+_RESTORE_IDLE_CALLBACK_SHIM_JS = """(() => {
+  const state = window.__pageCliRicShim;
+  if (!state) return {restored: false};
+  let restored = false;
+  if (window.requestIdleCallback === state.wrapped) {
+    if (state.hasOwn) {
+      window.requestIdleCallback = state.origFn;
+    } else {
+      delete window.requestIdleCallback;
+    }
+    restored = true;
+  }
+  delete window.__pageCliRicShim;
+  return {restored};
+})()"""
+
+
+def _enable_focus_emulation(session: PageSession) -> bool:
+    """Best-effort enable CDP focus emulation so minimized tabs keep visibilityState=visible and rAF active."""
+    try:
+        session.send("Emulation.setFocusEmulationEnabled", {"enabled": True})
+        return True
+    except CDPError:
+        return False
+
+
+def _ensure_page_active_for_send(
+    session: PageSession,
+    *,
+    focus_already_emulated: Optional[bool] = None,
+) -> Dict[str, Any]:
+    """Keep minimized/background tabs active for Gemini turn-0 submission without stealing OS focus.
+
+    When Chrome is minimized or the target tab is inactive (document.visibilityState === 'hidden'),
+    Chromium pauses compositor frames / requestAnimationFrame and can starve untimed
+    requestIdleCallback calls. Enabling CDP focus emulation flips visibilityState to 'visible'
+    and unfreezes rAF, while the bounded rIC shim guarantees untimed idle callbacks fire promptly.
+    """
+    if focus_already_emulated is None:
+        focus_emulated = _enable_focus_emulation(session)
+    else:
+        focus_emulated = bool(focus_already_emulated)
+    shim_res: Dict[str, Any] = {}
+    try:
+        raw = evaluate(session, _IDLE_CALLBACK_SHIM_JS)
+        if isinstance(raw, dict):
+            shim_res = raw
+    except CDPError:
+        pass
+    ric_patched = bool(shim_res.get("patched"))
+    return {
+        "focus_emulated": focus_emulated,
+        "visibility_state": shim_res.get("vis"),
+        "ric_patched": ric_patched,
+        "ric_active": bool(shim_res.get("active", ric_patched)),
+    }
+
+
+def _restore_page_after_send(session: PageSession) -> None:
+    """Best-effort cleanup of requestIdleCallback shim and CDP focus emulation on session exit."""
+    try:
+        evaluate(session, _RESTORE_IDLE_CALLBACK_SHIM_JS)
+    except CDPError:
+        pass
+    try:
+        session.send("Emulation.setFocusEmulationEnabled", {"enabled": False})
+    except CDPError:
+        pass
 
 
 def send_task(
@@ -580,6 +704,7 @@ def send_task(
     cfg: Optional[ResolvedConfig] = None,
     guard_retry_ms: int = 0,
     guard_retry_interval_ms: int = 500,
+    focus_already_emulated: Optional[bool] = None,
 ) -> Tuple[int, str, str, float]:
     """Prepare model/attachments/mode/input, record pre-send baseline right before click, and confirm submission.
 
@@ -602,6 +727,8 @@ def send_task(
         guard_retry_interval_ms=guard_retry_interval_ms,
         task_id=task_id,
     )
+
+    active_prep = _ensure_page_active_for_send(session, focus_already_emulated=focus_already_emulated)
 
     # Step 5: Model eligibility & switch BEFORE uploading attachments (Spec 4.1.5)
     if requested_model:
@@ -750,20 +877,23 @@ def send_task(
                     classification="adapter_broken",
                     reason="adapter_broken",
                 )
-            rest = prompt[len("@Gembridge") :].lstrip()
+            rest = prompt[len("@Gembridge") :].lstrip().replace("\r\n", "\n").replace("\r", "\n")
             if rest:
                 session.send("Input.insertText", {"text": " " + rest})
             current = evaluate(session, f"document.querySelector({prompt_sel})?.innerText||''")
             if current.rstrip().endswith("@"):
                 key(session, "Backspace", "Backspace")
         else:
-            session.send("Input.insertText", {"text": prompt})
+            session.send("Input.insertText", {"text": prompt.replace("\r\n", "\n").replace("\r", "\n")})
 
         typed = evaluate(session, f"document.querySelector({prompt_sel})?.innerText||''")
-        if (
-            prompt.startswith("@Gembridge")
-            and ("Gembridge" not in typed or prompt[len("@Gembridge") :].strip() not in typed)
-        ) or (not prompt.startswith("@Gembridge") and typed.strip() != prompt.strip()):
+        norm_typed = _normalize_editor_text(str(typed or ""))
+        if prompt.startswith("@Gembridge"):
+            norm_rest = _normalize_editor_text(prompt[len("@Gembridge") :])
+            input_ok = "Gembridge" in str(typed or "") and (not norm_rest or norm_rest in norm_typed)
+        else:
+            input_ok = norm_typed == _normalize_editor_text(prompt)
+        if not input_ok:
             raise DriverError(
                 "page-cli: 文本没有进入输入框，未发送。",
                 classification="input_failed",
@@ -802,6 +932,10 @@ def send_task(
         outerHTML=button_info["html"],
         editor_before_chars=len(typed),
         method="CDP Input.dispatchMouseEvent",
+        focus_emulated=active_prep["focus_emulated"],
+        visibility_state=active_prep["visibility_state"],
+        ric_patched=active_prep["ric_patched"],
+        ric_active=active_prep["ric_active"],
     )
 
     # Establish pre-send baseline and persist submitted=True right before clicking send.
@@ -829,28 +963,40 @@ def send_task(
     hard_deadline = click_mono + confirm_window_seconds
     reported_pending = False
     while time.monotonic() < hard_deadline:
-        confirm_state = evaluate(
-            session,
-            f"(() => {{const e=document.querySelector({prompt_sel}); const n=document.querySelectorAll({jsstr(ADAPTER['answer'])}).length; const body=document.body?.textContent||''; return {{url:location.href,composer:e?.textContent||'', answers:n, promptEcho:body.includes({jsstr(marker)})}}}})()",
-        )
-        composer_val = str(confirm_state.get("composer") or "")
-        if (
-            not composer_val.strip()
-            or int(confirm_state.get("answers") or 0) > baseline
-            or (confirm_state.get("url") != opened["url"] and confirm_state.get("promptEcho"))
-        ):
-            # Never leak prompt text into progress events (Spec 4.5 invariant 5).
-            sanitized_composer = "" if not composer_val.strip() else f"<non-empty:{len(composer_val)}>"
-            url_after = str(confirm_state.get("url") or opened["url"])
-            emit_progress(
-                "send_confirmed",
-                task_id=task_id,
-                composer_after=sanitized_composer,
-                answers_after=int(confirm_state.get("answers") or 0),
-                url_after=url_after,
-                confirmation_delay_seconds=round(time.monotonic() - click_mono, 3),
+        try:
+            confirm_state = evaluate(
+                session,
+                f"(() => {{const e=document.querySelector({prompt_sel}); const n=document.querySelectorAll({jsstr(ADAPTER['answer'])}).length; const body=document.body?.textContent||''; return {{url:location.href,composer:e?.textContent||'', answers:n, promptEcho:body.includes({jsstr(marker)})}}}})()",
             )
-            return baseline, str(opened["url"]), url_after, t_send_ms
+        except CDPError as exc:
+            err_s = str(exc)
+            if "CDP connection lost" in err_s or "failed to send" in err_s:
+                raise DriverError(
+                    "page-cli: 结果未知（send_unconfirmed）。发送后 CDP 连接中断，未重发，页面保持原样。",
+                    classification="unknown",
+                    reason="send_unconfirmed",
+                    hold_queue=True,
+                ) from exc
+            confirm_state = None
+        if isinstance(confirm_state, dict):
+            composer_val = str(confirm_state.get("composer") or "")
+            if (
+                not composer_val.strip()
+                or int(confirm_state.get("answers") or 0) > baseline
+                or (confirm_state.get("url") != opened["url"] and confirm_state.get("promptEcho"))
+            ):
+                # Never leak prompt text into progress events (Spec 4.5 invariant 5).
+                sanitized_composer = "" if not composer_val.strip() else f"<non-empty:{len(composer_val)}>"
+                url_after = str(confirm_state.get("url") or opened["url"])
+                emit_progress(
+                    "send_confirmed",
+                    task_id=task_id,
+                    composer_after=sanitized_composer,
+                    answers_after=int(confirm_state.get("answers") or 0),
+                    url_after=url_after,
+                    confirmation_delay_seconds=round(time.monotonic() - click_mono, 3),
+                )
+                return baseline, str(opened["url"]), url_after, t_send_ms
         if not reported_pending and time.monotonic() - click_mono >= pending_notice_seconds:
             emit_progress(
                 "send_confirmation_pending",
@@ -865,7 +1011,7 @@ def send_task(
             pass
         time.sleep(0.15)
     raise DriverError(
-        "page-cli: 结果未知（send_unconfirmed）。60 秒内未确认提交；未重发，页面保持原样。",
+        f"page-cli: 结果未知（send_unconfirmed）。{int(round(confirm_window_seconds))} 秒内未确认提交；未重发，页面保持原样。",
         classification="unknown",
         reason="send_unconfirmed",
         hold_queue=True,
@@ -2238,45 +2384,49 @@ def ask(
                         classification="adapter_broken",
                         reason="adapter_broken",
                     ) from exc
-                state = checked(
-                    session,
-                    require_prompt=False,
-                    check_dialogs=True,
-                    expected_account=cfg.expected_account,
-                    forbidden_markers=cfg.forbidden_account_markers,
-                    protected_ids=cfg.protected_conversations,
-                    on_protected_refused=_emit_protected_refused,
-                )
-                conversation_url = str(state.get("url") or conversation_url or "") or None
-                emit_progress(
-                    "opened",
-                    task_id=task_id,
-                    url=conversation_url,
-                    target_id=resolved_target_id,
-                    mode=eff_mode,
-                )
-                echoed = evaluate(session, f"(document.body?.textContent||'').includes({jsstr(resolved_marker)})")
-                if not echoed:
-                    raise DriverError(
-                        "page-cli: 目标对话里找不到本轮问题锚点，未发送。",
-                        classification="round_binding_failed",
-                        reason="round_binding_failed",
+                _enable_focus_emulation(session)
+                try:
+                    state = checked(
+                        session,
+                        require_prompt=False,
+                        check_dialogs=True,
+                        expected_account=cfg.expected_account,
+                        forbidden_markers=cfg.forbidden_account_markers,
+                        protected_ids=cfg.protected_conversations,
+                        on_protected_refused=_emit_protected_refused,
                     )
-                baseline = max(0, int(state["answers"]) - 1)
-                wait_res, obs_url = _resume_read_existing(
-                    session,
-                    task_id=task_id,
-                    target_id=resolved_target_id,
-                    baseline_turns=baseline,
-                    marker=resolved_marker,
-                    timeout=eff_timeout,
-                    telemetry_sub=telemetry_sub,
-                    expected_account=cfg.expected_account,
-                    forbidden_markers=cfg.forbidden_account_markers,
-                    protected_ids=cfg.protected_conversations,
-                )
-                if obs_url:
-                    conversation_url = obs_url
+                    conversation_url = str(state.get("url") or conversation_url or "") or None
+                    emit_progress(
+                        "opened",
+                        task_id=task_id,
+                        url=conversation_url,
+                        target_id=resolved_target_id,
+                        mode=eff_mode,
+                    )
+                    echoed = evaluate(session, f"(document.body?.textContent||'').includes({jsstr(resolved_marker)})")
+                    if not echoed:
+                        raise DriverError(
+                            "page-cli: 目标对话里找不到本轮问题锚点，未发送。",
+                            classification="round_binding_failed",
+                            reason="round_binding_failed",
+                        )
+                    baseline = max(0, int(state["answers"]) - 1)
+                    wait_res, obs_url = _resume_read_existing(
+                        session,
+                        task_id=task_id,
+                        target_id=resolved_target_id,
+                        baseline_turns=baseline,
+                        marker=resolved_marker,
+                        timeout=eff_timeout,
+                        telemetry_sub=telemetry_sub,
+                        expected_account=cfg.expected_account,
+                        forbidden_markers=cfg.forbidden_account_markers,
+                        protected_ids=cfg.protected_conversations,
+                    )
+                    if obs_url:
+                        conversation_url = obs_url
+                finally:
+                    _restore_page_after_send(session)
 
             emit_progress(
                 "wait_done_summary",
@@ -2480,136 +2630,146 @@ def ask(
                     reason="adapter_broken",
                 ) from exc
 
-            if continued_from_url is not None and continue_needs_navigate:
-                emit_progress("continue_navigating", task_id=task_id, conversation_url=continued_from_url)
-                try:
-                    session.send("Page.navigate", {"url": continued_from_url})
-                except CDPError as exc:
-                    raise DriverError(
-                        f"page-cli: 页面适配器失效：导航至续接对话失败 ({exc})。",
-                        classification="adapter_broken",
-                        reason="adapter_broken",
-                    ) from exc
-                nav_deadline = time.monotonic() + 25.0
-                want_cid = extract_conversation_id(continued_from_url)
-                while time.monotonic() < nav_deadline:
-                    cur_u = evaluate(session, "location.href")
-                    if extract_conversation_id(str(cur_u or "")) == want_cid:
-                        break
-                    time.sleep(0.25)
+            focus_emulated = _enable_focus_emulation(session)
+            try:
+                if continued_from_url is not None and continue_needs_navigate:
+                    emit_progress("continue_navigating", task_id=task_id, conversation_url=continued_from_url)
+                    try:
+                        session.send("Page.navigate", {"url": continued_from_url})
+                    except CDPError as exc:
+                        raise DriverError(
+                            f"page-cli: 页面适配器失效：导航至续接对话失败 ({exc})。",
+                            classification="adapter_broken",
+                            reason="adapter_broken",
+                        ) from exc
+                    nav_deadline = time.monotonic() + 25.0
+                    want_cid = extract_conversation_id(continued_from_url)
+                    while time.monotonic() < nav_deadline:
+                        try:
+                            cur_u = evaluate(session, "location.href")
+                        except CDPError:
+                            cur_u = None
+                        if extract_conversation_id(str(cur_u or "")) == want_cid:
+                            break
+                        time.sleep(0.25)
 
-            opened = open_task(
-                session,
-                expected_account=cfg.expected_account,
-                forbidden_markers=cfg.forbidden_account_markers,
-                protected_ids=cfg.protected_conversations,
-                on_protected_refused=_emit_protected_refused,
-                allow_existing_conversation=(continued_from_url is not None),
-                requested_model=model_tier,
-                guard_retry_ms=cfg.account_guard_retry_ms,
-                guard_retry_interval_ms=cfg.account_guard_retry_interval_ms,
-                task_id=task_id,
-            )
-            conversation_url = str(opened.get("url") or conversation_url or "") or None
-            if continued_from_url is not None:
-                want_cid = extract_conversation_id(continued_from_url)
-                got_cid = extract_conversation_id(conversation_url or "")
-                if want_cid and got_cid != want_cid:
-                    raise DriverError(
-                        "page-cli: 导航后目标对话与续接目标不一致，未发送。",
-                        classification="conversation_mismatch",
-                        reason="conversation_mismatch",
-                    )
-            emit_progress(
-                "opened",
-                task_id=task_id,
-                url=conversation_url,
-                target_id=resolved_target_id,
-                mode=eff_mode,
-            )
-
-            # Fail-closed telemetry pre-check & subscription BEFORE typing/clicking (Spec 2.3.6 & C06).
-            tel_obj, tel_ok, tel_err = _create_telemetry(telemetry_kind, cfg)
-            if not tel_ok:
-                emit_progress("gateway_telemetry_gap", task_id=task_id, reason="gateway_telemetry_unavailable")
-                raise DriverError(
-                    _human_error(tel_err or "网关遥测不可用，已拒绝发送。"),
-                    classification="adapter_broken",
-                    reason="gateway_telemetry_unavailable",
-                    hold_queue=False,
+                opened = open_task(
+                    session,
+                    expected_account=cfg.expected_account,
+                    forbidden_markers=cfg.forbidden_account_markers,
+                    protected_ids=cfg.protected_conversations,
+                    on_protected_refused=_emit_protected_refused,
+                    allow_existing_conversation=(continued_from_url is not None),
+                    requested_model=model_tier,
+                    guard_retry_ms=cfg.account_guard_retry_ms,
+                    guard_retry_interval_ms=cfg.account_guard_retry_interval_ms,
+                    task_id=task_id,
                 )
-            if tel_obj is not None:
-                telemetry_sub = tel_obj.subscribe(task_id, before_send=True)
-                emit_progress("gateway_subscribed", task_id=task_id, health=tel_obj.health(), kind=telemetry_kind)
-            else:
-                emit_progress("telemetry_disabled", task_id=task_id, mode=telemetry_kind)
+                conversation_url = str(opened.get("url") or conversation_url or "") or None
+                if continued_from_url is not None:
+                    want_cid = extract_conversation_id(continued_from_url)
+                    got_cid = extract_conversation_id(conversation_url or "")
+                    if want_cid and got_cid != want_cid:
+                        raise DriverError(
+                            "page-cli: 导航后目标对话与续接目标不一致，未发送。",
+                            classification="conversation_mismatch",
+                            reason="conversation_mismatch",
+                        )
+                emit_progress(
+                    "opened",
+                    task_id=task_id,
+                    url=conversation_url,
+                    target_id=resolved_target_id,
+                    mode=eff_mode,
+                )
 
-            def _record_baseline(t_send_ms: float, url_before: str) -> None:
-                nonlocal submitted, phase
-                phase = "sending"
-                snap = tracker.mark_send_baseline(t_send_ms, url_before)
-                emit_progress("baseline_recorded", task_id=task_id, **snap)
-                # Persist submitted=True right at the send boundary (fail-closed against kill -9 / Ctrl-C)
+                # Fail-closed telemetry pre-check & subscription BEFORE typing/clicking (Spec 2.3.6 & C06).
+                tel_obj, tel_ok, tel_err = _create_telemetry(telemetry_kind, cfg)
+                if not tel_ok:
+                    emit_progress("gateway_telemetry_gap", task_id=task_id, reason="gateway_telemetry_unavailable")
+                    raise DriverError(
+                        _human_error(tel_err or "网关遥测不可用，已拒绝发送。"),
+                        classification="adapter_broken",
+                        reason="gateway_telemetry_unavailable",
+                        hold_queue=False,
+                    )
+                if tel_obj is not None:
+                    telemetry_sub = tel_obj.subscribe(task_id, before_send=True)
+                    emit_progress("gateway_subscribed", task_id=task_id, health=tel_obj.health(), kind=telemetry_kind)
+                else:
+                    emit_progress("telemetry_disabled", task_id=task_id, mode=telemetry_kind)
+
+                def _record_baseline(t_send_ms: float, url_before: str) -> None:
+                    nonlocal submitted, phase
+                    phase = "sending"
+                    snap = tracker.mark_send_baseline(t_send_ms, url_before)
+                    emit_progress("baseline_recorded", task_id=task_id, **snap)
+                    # Persist submitted=True right at the send boundary (fail-closed against kill -9 / Ctrl-C)
+                    submitted = True
+                    guard.mark_submitted(target_id=resolved_target_id)
+
+                eff_confirm_window = min(60.0, float(eff_timeout))
+                baseline_turns, baseline_url, url_after, _ = send_task(
+                    session,
+                    prompt or "",
+                    task_id=task_id,
+                    mode=eff_mode,
+                    opened_state=opened,
+                    expected_account=cfg.expected_account,
+                    forbidden_markers=cfg.forbidden_account_markers,
+                    protected_ids=cfg.protected_conversations,
+                    on_before_send_click=_record_baseline,
+                    on_protected_refused=_emit_protected_refused,
+                    confirm_window_seconds=eff_confirm_window,
+                    is_continue=(continued_from_url is not None),
+                    requested_model=model_tier,
+                    attachments=attachment_specs,
+                    cfg=cfg,
+                    guard_retry_ms=cfg.account_guard_retry_ms,
+                    guard_retry_interval_ms=cfg.account_guard_retry_interval_ms,
+                    focus_already_emulated=focus_emulated,
+                )
                 submitted = True
-                guard.mark_submitted(target_id=resolved_target_id)
+                conversation_url = url_after or baseline_url
+                write_last_task(
+                    eff_lock_dir,
+                    task_id=task_id,
+                    state="submitted",
+                    target_id=resolved_target_id,
+                    conversation_url=conversation_url,
+                    mode=eff_mode,
+                    profile=cfg.profile,
+                    telemetry_kind=telemetry_kind,
+                )
+                emit_progress("submitted", task_id=task_id, baseline_turns=baseline_turns, mode=eff_mode)
 
-            baseline_turns, baseline_url, url_after, _ = send_task(
-                session,
-                prompt or "",
-                task_id=task_id,
-                mode=eff_mode,
-                opened_state=opened,
-                expected_account=cfg.expected_account,
-                forbidden_markers=cfg.forbidden_account_markers,
-                protected_ids=cfg.protected_conversations,
-                on_before_send_click=_record_baseline,
-                on_protected_refused=_emit_protected_refused,
-                is_continue=(continued_from_url is not None),
-                requested_model=model_tier,
-                attachments=attachment_specs,
-                cfg=cfg,
-                guard_retry_ms=cfg.account_guard_retry_ms,
-                guard_retry_interval_ms=cfg.account_guard_retry_interval_ms,
-            )
-            submitted = True
-            conversation_url = url_after or baseline_url
-            write_last_task(
-                eff_lock_dir,
-                task_id=task_id,
-                state="submitted",
-                target_id=resolved_target_id,
-                conversation_url=conversation_url,
-                mode=eff_mode,
-                profile=cfg.profile,
-                telemetry_kind=telemetry_kind,
-            )
-            emit_progress("submitted", task_id=task_id, baseline_turns=baseline_turns, mode=eff_mode)
+                phase = "waiting"
+                wait_res = wait_done(
+                    session,
+                    task_id=task_id,
+                    target_id=resolved_target_id,
+                    baseline_turns=baseline_turns,
+                    baseline_url=baseline_url,
+                    marker=resolved_marker or "",
+                    tracker=tracker,
+                    driver=driver,
+                    telemetry_sub=telemetry_sub,
+                    timeout=eff_timeout,
+                    config=cfg_wait,
+                )
+                if driver.last_url:
+                    conversation_url = driver.last_url
 
-            phase = "waiting"
-            wait_res = wait_done(
-                session,
-                task_id=task_id,
-                target_id=resolved_target_id,
-                baseline_turns=baseline_turns,
-                baseline_url=baseline_url,
-                marker=resolved_marker or "",
-                tracker=tracker,
-                driver=driver,
-                telemetry_sub=telemetry_sub,
-                timeout=eff_timeout,
-                config=cfg_wait,
-            )
-            if driver.last_url:
-                conversation_url = driver.last_url
-
-            emit_progress(
-                "wait_done_summary",
-                task_id=task_id,
-                state=wait_res.state,
-                reason=wait_res.reason,
-                milestones=wait_res.milestones,
-                session_summary=wait_res.session_summary,
-            )
+                emit_progress(
+                    "wait_done_summary",
+                    task_id=task_id,
+                    state=wait_res.state,
+                    reason=wait_res.reason,
+                    milestones=wait_res.milestones,
+                    session_summary=wait_res.session_summary,
+                )
+            finally:
+                _restore_page_after_send(session)
 
         finished_at = rfc3339_now()
         elapsed = round(time.monotonic() - start_mono, 3)

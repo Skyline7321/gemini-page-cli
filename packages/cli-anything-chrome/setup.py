@@ -5,7 +5,7 @@ README = Path(__file__).with_name("README.md")
 
 setup(
     name="cli-anything-chrome",
-    version="0.2.0",
+    version="0.3.1",
     description="Drive a real Chromium/Chrome through CDP from the command line (Windows-ported agent harness).",
     long_description=README.read_text(encoding="utf-8") if README.is_file() else "",
     long_description_content_type="text/markdown",

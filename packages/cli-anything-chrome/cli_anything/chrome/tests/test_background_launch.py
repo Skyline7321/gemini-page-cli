@@ -35,6 +35,9 @@ def test_show_chrome_opens_visible_window_with_url() -> None:
     )
     assert "--no-startup-window" not in cmd
     assert "--headless=new" not in cmd
+    assert "--disable-background-timer-throttling" in cmd
+    assert "--disable-renderer-backgrounding" in cmd
+    assert "--disable-backgrounding-occluded-windows" in cmd
     assert "https://gemini.google.com/app" in cmd
 
 

@@ -2,7 +2,7 @@
 
 中文 | [English](README.en.md)
 
-![version](https://img.shields.io/badge/version-v0.3.0-blue)
+![version](https://img.shields.io/badge/version-v0.3.1-blue)
 ![platform](https://img.shields.io/badge/platform-Windows-lightgrey)
 ![license](https://img.shields.io/badge/license-MIT-green)
 ![tests](https://img.shields.io/badge/tests-295%20passed-brightgreen)
@@ -194,6 +194,18 @@ Gemini 页面不暴露剩余额度数字时诚实显示 unknown，不估算。
 - 撞到限额或验证会停下来，不自动重试
 - 工具调用的确认框由你本人点，不自动点允许
 - 请遵守 Gemini 的服务条款，本项目不提供多账号批量、转售等用途
+
+## 更新日志
+
+### v0.3.1
+
+这一版主要修发送的可靠性，日常用的时候会顺一些：
+
+- 专用浏览器窗口最小化、或者切到后台时，消息也能正常发出去，不再卡在「发送未确认」
+- 多行输入不再被误判成「文本没有进入输入框」，空行、零宽字符、Windows 换行都能对上
+- 新开标签页还没跳到 Gemini 页面时，会等它跳完再判断，不再直接报错
+- 发送确认时碰到一瞬间的连接抖动会继续确认；真断线了会明确告诉你结果未知，不会偷偷重发
+- 短超时设置不再越界，确认窗口跟着你的超时设置走
 
 ## 路线图
 

@@ -1753,3 +1753,339 @@ def test_c06_s1_native_telemetry_defaults_and_auto_alignment(
     _assert_valid_envelope(env_m, expected_state="error")
     assert env_m["reason"] == "gateway_telemetry_unavailable"
     assert not any(m.startswith("Input.") for m, _ in sess_missing.commands)
+
+
+def test_send_enables_focus_emulation_and_ric_shim_and_restores(monkeypatch, tmp_path: Path) -> None:
+    """Hidden/minimized tabs must receive focus emulation + bounded requestIdleCallback shim before send click, and restore both on exit."""
+    runner = CliRunner()
+    evals: List[str] = []
+    ric_active = {"patched": False}
+
+    class _TrackingSession(FakePageSession):
+        def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+            evals.append(expression)
+            if "__pageCliRicShim" in expression and "delete window.__pageCliRicShim" in expression:
+                was_patched = ric_active["patched"]
+                ric_active["patched"] = False
+                return {"restored": was_patched}
+            if "__pageCliRicShim" in expression and "window.__pageCliRicShim = {" in expression:
+                ric_active["patched"] = True
+                return {"vis": "visible", "patched": True}
+            return super().evaluate(expression, await_promise=await_promise)
+
+    sess = _TrackingSession(answer_text="minimized ok")
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "--mode", "chat", "hello minimized"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_min")},
+    )
+    assert res.exit_code == 0, res.output
+    emul_cmds = [(m, p) for m, p in sess.commands if m == "Emulation.setFocusEmulationEnabled"]
+    assert emul_cmds == [
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": False}),
+    ]
+    # Focus emulation must be enabled BEFORE Input.dispatchMouseEvent and restored AFTER
+    first_emul_idx = next(i for i, (m, _) in enumerate(sess.commands) if m == "Emulation.setFocusEmulationEnabled")
+    send_click_idx = next(i for i, (m, _) in enumerate(sess.commands) if m == "Input.dispatchMouseEvent")
+    last_emul_idx = max(i for i, (m, _) in enumerate(sess.commands) if m == "Emulation.setFocusEmulationEnabled")
+    assert first_emul_idx < send_click_idx < last_emul_idx
+    install_idxs = [i for i, e in enumerate(evals) if "window.__pageCliRicShim = {" in e]
+    restore_idxs = [i for i, e in enumerate(evals) if "delete window.__pageCliRicShim" in e]
+    assert len(install_idxs) == 1
+    assert len(restore_idxs) == 1
+    assert install_idxs[0] < restore_idxs[0]
+    assert ric_active["patched"] is False
+    evs = _parse_stderr_jsonl(res.stderr)
+    send_ev = next(e for e in evs if e["event"] == "send_target")
+    assert send_ev["focus_emulated"] is True
+    assert send_ev["visibility_state"] == "visible"
+    assert send_ev["ric_patched"] is True
+    assert send_ev["ric_active"] is True
+
+
+def test_send_restores_ric_shim_and_focus_emulation_on_error(monkeypatch, tmp_path: Path) -> None:
+    """Even when send click raises an error, both rIC shim and focus emulation must be restored on exit."""
+    from cli_anything.chrome.utils.cdp import CDPError
+
+    runner = CliRunner()
+    ric_active = {"patched": False}
+    restore_calls = {"count": 0}
+
+    class _FailingSendSession(FakePageSession):
+        def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+            if "__pageCliRicShim" in expression and "delete window.__pageCliRicShim" in expression:
+                restore_calls["count"] += 1
+                ric_active["patched"] = False
+                return {"restored": True}
+            if "__pageCliRicShim" in expression and "window.__pageCliRicShim = {" in expression:
+                ric_active["patched"] = True
+                return {"vis": "visible", "patched": True}
+            return super().evaluate(expression, await_promise=await_promise)
+
+    sess = _FailingSendSession(send_click_raises=CDPError("mouse dispatch boom"))
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "--mode", "chat", "hello error restore"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_err_restore")},
+    )
+    assert res.exit_code == 2
+    assert restore_calls["count"] == 1
+    assert ric_active["patched"] is False
+    emul_cmds = [(m, p) for m, p in sess.commands if m == "Emulation.setFocusEmulationEnabled"]
+    assert emul_cmds == [
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": False}),
+    ]
+
+
+def test_send_tolerates_focus_emulation_cdp_error(monkeypatch, tmp_path: Path) -> None:
+    """Emulation.setFocusEmulationEnabled CDPError must not block sending."""
+    from cli_anything.chrome.utils.cdp import CDPError
+
+    runner = CliRunner()
+
+    class _NoEmulSession(FakePageSession):
+        def send(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+            if method == "Emulation.setFocusEmulationEnabled":
+                raise CDPError("Emulation domain unsupported")
+            return super().send(method, params=params, timeout=timeout)
+
+    sess = _NoEmulSession(answer_text="fallback ok")
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "hello fallback"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_noemul")},
+    )
+    assert res.exit_code == 0, res.output
+    evs = _parse_stderr_jsonl(res.stderr)
+    send_ev = next(e for e in evs if e["event"] == "send_target")
+    assert send_ev["focus_emulated"] is False
+
+
+def test_multiline_prompt_quill_innertext_and_marker(monkeypatch, tmp_path: Path) -> None:
+    """Multi-line prompts inserted into Quill expand \\n to \\n\\n in innerText and must not trigger input_failed."""
+    from page_cli.cli import compute_prompt_marker
+
+    multiline_prompt = (
+        "[Console room] main group (group, big)\n"
+        "[From] Alice (alice)\n\n"
+        "@Gemini test: please reply with one line CONSOLE-RT03-OK\n\n"
+        "Reply in full."
+    )
+    # Marker must be single-line so it matches user-query.textContent (which strips <p> boundaries)
+    assert "\n" not in compute_prompt_marker(multiline_prompt)
+    assert compute_prompt_marker(multiline_prompt) == "[Console room] main group (group, big)"
+
+    class _QuillSession(FakePageSession):
+        def send(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+            if method == "Input.insertText":
+                raw = str((params or {}).get("text") or "")
+                # Simulate Chromium innerText over Quill <p> paragraphs (\n -> \n\n, blank -> \n\n\n\n)
+                self.composer_text += raw.replace("\n", "\n\n")
+                self.commands.append((method, dict(params or {})))
+                return {}
+            return super().send(method, params=params, timeout=timeout)
+
+    runner = CliRunner()
+    sess = _QuillSession(answer_text="CONSOLE-RT03-OK")
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "--file", "-"],
+        input=multiline_prompt,
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_ml")},
+    )
+    assert res.exit_code == 0, res.output
+    env = json.loads(res.stdout.strip())
+    assert env["state"] == "done"
+    assert env["answer"] == "CONSOLE-RT03-OK"
+
+
+def test_open_task_waits_for_new_tab_navigation_from_about_blank(monkeypatch, tmp_path: Path) -> None:
+    """Newly created /app tabs briefly report location.href='about:blank' before commit; open_task must wait instead of failing adapter_broken."""
+    from page_cli.cli import DriverError, open_task
+
+    class _NavigatingSession(FakePageSession):
+        def __init__(self, urls: List[str]) -> None:
+            super().__init__(answer_text="nav ok")
+            self._urls = list(urls)
+            self._idx = 0
+
+        def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+            if "placeholder:" in expression:
+                cur_url = self._urls[min(self._idx, len(self._urls) - 1)]
+                self._idx += 1
+                ready = "complete" if cur_url.startswith("https://gemini.google.com/app") else "loading"
+                return {
+                    "url": cur_url,
+                    "title": "Google Gemini" if ready == "complete" else "",
+                    "ready": ready,
+                    "prompt": ready == "complete",
+                    "task": ready == "complete",
+                    "chat": ready == "complete",
+                    "answers": 0,
+                    "placeholder": "Ask Gemini",
+                    "account": True,
+                    "wrong": False,
+                    "captcha": False,
+                    "quota": False,
+                    "dialogs": False,
+                }
+            return super().evaluate(expression, await_promise=await_promise)
+
+    monkeypatch.setattr("page_cli.cli.time.sleep", lambda *_a, **_kw: None)
+    sess_ok = _NavigatingSession(["about:blank", "about:blank", "https://gemini.google.com/app"])
+    st = open_task(sess_ok, timeout=5)
+    assert st["url"] == "https://gemini.google.com/app"
+    assert sess_ok._idx == 3
+
+    # Settled non-Gemini URL must still fail immediately on first check
+    sess_bad = _NavigatingSession(["https://example.com"])
+    try:
+        open_task(sess_bad, timeout=5)
+        raise AssertionError("expected DriverError for non-Gemini URL")
+    except DriverError as exc:
+        assert exc.classification == "adapter_broken"
+        assert sess_bad._idx == 1
+
+
+def test_send_confirm_tolerates_transient_cdp_error_and_fails_closed_on_disconnect(monkeypatch, tmp_path: Path) -> None:
+    """Transient CDPError during post-click confirmation retries; lost CDP connection exits 2 (send_unconfirmed), never 3 (internal)."""
+    from cli_anything.chrome.utils.cdp import CDPError
+
+    runner = CliRunner()
+
+    class _TransientConfirmSession(FakePageSession):
+        def __init__(self) -> None:
+            super().__init__(answer_text="transient confirm ok")
+            self.confirm_calls = 0
+
+        def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+            if "promptEcho:" in expression:
+                self.confirm_calls += 1
+                if self.confirm_calls == 1:
+                    raise CDPError("page JS error: Execution context was destroyed")
+            return super().evaluate(expression, await_promise=await_promise)
+
+    monkeypatch.setattr("page_cli.cli.time.sleep", lambda *_a, **_kw: None)
+    sess_ok = _TransientConfirmSession()
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess_ok,
+    )
+    r_ok = runner.invoke(
+        cli,
+        ["ask", "--json", "transient test"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_trans")},
+    )
+    assert r_ok.exit_code == 0, r_ok.output
+    assert sess_ok.confirm_calls >= 2
+    assert json.loads(r_ok.stdout.strip())["answer"] == "transient confirm ok"
+
+    class _DisconnectConfirmSession(FakePageSession):
+        def evaluate(self, expression: str, await_promise: bool = False) -> Any:
+            if "promptEcho:" in expression:
+                raise CDPError("CDP connection lost while waiting for Runtime.evaluate")
+            return super().evaluate(expression, await_promise=await_promise)
+
+    sess_dc = _DisconnectConfirmSession()
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess_dc,
+    )
+    r_dc = runner.invoke(
+        cli,
+        ["ask", "--json", "disconnect test"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_dc")},
+    )
+    assert r_dc.exit_code == 2, r_dc.output
+    env_dc = json.loads(r_dc.stdout.strip())
+    _assert_valid_envelope(env_dc, expected_state="unknown")
+    assert env_dc["reason"] == "send_unconfirmed"
+    assert env_dc["queue_released"] is False
+
+
+def test_multiline_prompt_normalization_fail_closed_and_zwsp(monkeypatch, tmp_path: Path) -> None:
+    """Normalization strips Quill zero-width artifacts and CRLF, but fails closed (input_failed, no send) on truncated multiline input."""
+    from page_cli.cli import _normalize_editor_text
+
+    assert _normalize_editor_text("line1\r\n\r\nline2\u200b\n\ufeffline3") == "line1\nline2\nline3"
+    assert _normalize_editor_text("a\nb") != _normalize_editor_text("a")
+
+    class _TruncatingSession(FakePageSession):
+        def send(self, method: str, params: Optional[Dict[str, Any]] = None, timeout: Optional[float] = None) -> Dict[str, Any]:
+            if method == "Input.insertText":
+                raw = str((params or {}).get("text") or "")
+                # Drop second line to simulate truncated editor input
+                self.composer_text = raw.split("\n")[0]
+                self.commands.append((method, dict(params or {})))
+                return {}
+            return super().send(method, params=params, timeout=timeout)
+
+    runner = CliRunner()
+    sess = _TruncatingSession()
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "APP1", "type": "page", "url": "https://gemini.google.com/app", "webSocketDebuggerUrl": "ws://127.0.0.1/1"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "line 1\nline 2"],
+        env={"PAGE_CLI_HOME": str(tmp_path / "pcli_trunc")},
+    )
+    assert res.exit_code == 3, res.output
+    env = json.loads(res.stdout.strip())
+    assert env["classification"] == "input_failed"
+    assert env["queue_released"] is True
+    assert not any(m == "Input.dispatchMouseEvent" for m, _ in sess.commands)
+
+
+def test_resume_enables_and_restores_focus_emulation(monkeypatch, tmp_path: Path) -> None:
+    """Read-only --resume-task-id must enable and restore CDP focus emulation so minimized tabs do not freeze DOM flush."""
+    runner = CliRunner()
+    home = tmp_path / "pcli_res_focus"
+    sess = FakePageSession(
+        url="https://gemini.google.com/app/conv123456",
+        answers_initial=1,
+        answer_text="resumed minimized ok",
+        echo_present=True,
+    )
+    _patch_cdp(
+        monkeypatch,
+        [{"id": "TABR", "type": "page", "url": "https://gemini.google.com/app/conv123456", "webSocketDebuggerUrl": "ws://127.0.0.1/r"}],
+        sess,
+    )
+    res = runner.invoke(
+        cli,
+        ["ask", "--json", "--resume-task-id", "task-res-1", "--target-id", "TABR", "--marker", "hello"],
+        env={"PAGE_CLI_HOME": str(home)},
+    )
+    assert res.exit_code == 0, res.output
+    emul_cmds = [(m, p) for m, p in sess.commands if m == "Emulation.setFocusEmulationEnabled"]
+    assert emul_cmds == [
+        ("Emulation.setFocusEmulationEnabled", {"enabled": True}),
+        ("Emulation.setFocusEmulationEnabled", {"enabled": False}),
+    ]

@@ -217,7 +217,7 @@ def test_tb1_to_tb8_and_tb18_crud_state_machine_optimistic_lock_and_audit(tmp_pa
                     assert err and "invalid_argument" in msg5 and "blocked_reason" in msg5
 
                     # TB6: update status=blocked WITH blocked_reason -> ok; leave blocked -> blocked_reason cleared
-                    secret_blocked = "等先生拍板-SECRET-BLOCK-773"
+                    secret_blocked = "pending-approval-SECRET-BLOCK-773"
                     err, r6a = await _mcp_call(
                         client,
                         hdrs,
